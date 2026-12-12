@@ -594,6 +594,19 @@
       padding: 4px 9px; border-radius: 8px;
       background: var(--surface-variant); color: var(--primary-dark);
     }
+    .wk-fair-badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 3px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 700;
+      background: var(--surface-variant); color: var(--primary-dark);
+    }
+    .wk-fair-badge.warn {
+      background: var(--warning-bg); color: var(--warning);
+    }
+    .wk-anticheat-note {
+      font-size: 0.72rem; color: var(--muted); background: var(--surface-low);
+      border: 1px solid var(--outline); border-radius: 10px; padding: 8px 10px;
+      margin-top: 8px; line-height: 1.4;
+    }
   </style>
 <script src="/_aistudio-iframe.js?v=b4dec409"></script></head>
 <body>
@@ -901,6 +914,9 @@
           <button type="button" class="btn btn-outline btn-sm" onclick="wkResetSet()">↺ Đếm lại</button>
           <button type="button" id="wkOffBtn" class="btn btn-sm" style="display:none; background:var(--danger-bg); color:var(--danger); border:1px solid var(--danger-border);" onclick="wkStopCamera()">Tắt cam</button>
         </div>
+      </div>
+      <div class="wk-anticheat-note" id="wkAntiCheatBar">
+        🛡️ <strong>Chống gian lận bật:</strong> Yêu cầu đủ biên độ chuyển động, nhịp nghỉ tự nhiên và gắn nhãn khi chỉnh tay (<code>+1/-1</code>) hoặc dùng cảm biến chuyển động cơ bản.
       </div>
 
       <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--outline);">
@@ -4102,6 +4118,107 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
     capCanvas: null, motCanvas: null, prevGray: null, motDir: "idle", motY: null, motMinY: null, motMaxY: null
   };
 
+  const wkAntiCheat = {
+    source: "ai_pose",          // "ai_pose" | "gemini_verified" | "motion_fallback" | "manual_edited"
+    manualEdits: 0,
+    lastManualMs: 0,
+    peakProg: 0,
+    minProg: 1,
+    repIntervals: [],
+    lastPoseSeenMs: 0,
+    validPoseFrames: 0
+  };
+
+  function wkMarkSource(nextSrc) {
+    if (nextSrc === "manual_edited") {
+      wkAntiCheat.source = "manual_edited";
+    } else if (wkAntiCheat.source !== "manual_edited") {
+      if (nextSrc === "gemini_verified") {
+        wkAntiCheat.source = "gemini_verified";
+      } else if (nextSrc === "motion_fallback" && wkAntiCheat.source !== "gemini_verified") {
+        wkAntiCheat.source = "motion_fallback";
+      } else if (nextSrc === "ai_pose" && wkAntiCheat.source === "idle") {
+        wkAntiCheat.source = "ai_pose";
+      }
+    }
+    wkUpdateAntiCheatBar();
+  }
+
+  function wkGetSourceLabel(src) {
+    if (src === "gemini_verified") return "✨ AI Gemini xác nhận";
+    if (src === "ai_pose") return "🤖 AI Khung xương";
+    if (src === "motion_fallback") return "📹 Chuyển động cơ bản";
+    if (src === "manual_edited") return "✋ Có chỉnh tay (+1/-1)";
+    return "🏋️ Buổi tập";
+  }
+
+  function wkUpdateAntiCheatBar() {
+    const bar = document.getElementById("wkAntiCheatBar");
+    if (!bar) return;
+    const srcLbl = wkGetSourceLabel(wkAntiCheat.source);
+    const editTxt = wkAntiCheat.manualEdits > 0 ? ` • Đã chỉnh tay ${wkAntiCheat.manualEdits} lần` : "";
+    bar.innerHTML = `🛡️ <strong>Trạng thái đếm:</strong> ${escHtml(srcLbl)}${escHtml(editTxt)} — Cần đi đủ pha &amp; đúng góc để tính 1 rep chuẩn.`;
+  }
+
+  function wkHasCoreLandmarks(lms, exId, minV) {
+    if (!lms || lms.length < 29) return false;
+    const ok = (idx) => wkVis(lms[idx]) >= Math.max(0.2, minV - 0.04);
+    if (exId === "squat") {
+      const lCore = ok(23) && ok(25);
+      const rCore = ok(24) && ok(26);
+      const shOk = ok(11) || ok(12);
+      return (lCore || rCore) && shOk;
+    }
+    if (exId === "pushup") {
+      const lArm = ok(11) && ok(13) && ok(15);
+      const rArm = ok(12) && ok(14) && ok(16);
+      return lArm || rArm;
+    }
+    if (exId === "arm_raise" || exId === "jumping_jack") {
+      return ok(11) && ok(12) && ((ok(15) && ok(16)) || (ok(13) && ok(14)));
+    }
+    if (exId === "high_knees") {
+      return (ok(23) && ok(25)) || (ok(24) && ok(26));
+    }
+    if (exId === "plank") {
+      const lLine = ok(11) && ok(23) && ok(27);
+      const rLine = ok(12) && ok(24) && ok(28);
+      return lLine || rLine;
+    }
+    return true;
+  }
+
+  function wkRecordValidRep(nowMs, progVal) {
+    const minIntervalMs = wkState.exId === "high_knees" ? 360 : 620;
+    if (wkState.lastRepMs > 0 && (nowMs - wkState.lastRepMs) < minIntervalMs) {
+      return false;
+    }
+    const span = wkAntiCheat.peakProg - Math.min(wkAntiCheat.minProg, progVal ?? 0);
+    if (span < 0.35) {
+      return false;
+    }
+    if (wkState.lastRepMs > 0) {
+      const gap = nowMs - wkState.lastRepMs;
+      wkAntiCheat.repIntervals.push(gap);
+      if (wkAntiCheat.repIntervals.length > 20) wkAntiCheat.repIntervals.shift();
+      // Flag suspiciously uniform robotic timing (e.g., 6+ reps within +-25ms)
+      if (wkAntiCheat.repIntervals.length >= 6) {
+        const recent = wkAntiCheat.repIntervals.slice(-6);
+        const avg = recent.reduce((a, b) => a + b, 0) / recent.length;
+        const maxDev = Math.max(...recent.map(x => Math.abs(x - avg)));
+        if (maxDev < 22 && avg < 900) {
+          showToast("⚠️ Nhịp đếm quá đều bất thường — hãy tập tự nhiên trước camera!");
+        }
+      }
+    }
+    wkAntiCheat.peakProg = 0;
+    wkAntiCheat.minProg = 1;
+    wkState.count += 1;
+    wkState.lastRepMs = nowMs;
+    wkMarkSource("ai_pose");
+    return true;
+  }
+
   function wkCurEx() { return WK_EXERCISES.find(e => e.id === wkState.exId) || WK_EXERCISES[0]; }
   function wkAngle(a, b, c, ar) {
     const sx = (ar && ar > 0.2 && ar < 5) ? ar : 1;
@@ -4209,7 +4326,7 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
               <span style="width:34px;height:34px;border-radius:10px;background:var(--primary-container);display:inline-flex;align-items:center;justify-content:center;font-size:1.05rem;">${meta ? meta.icon : "🏋️"}</span>
               <div style="min-width:0;">
                 <div style="font-weight:700;font-size:0.86rem;">${escHtml(w.exerciseName)}</div>
-                <div class="muted" style="font-size:0.72rem;">${escHtml(w.time || "")} • ${w.count} ${w.unit === "sec" ? "giây" : "cái"}${w.formScore ? ` • Tư thế ${w.formScore}/100` : ""}</div>
+                <div class="muted" style="font-size:0.72rem;">${escHtml(w.time || "")} • ${w.count} ${w.unit === "sec" ? "giây" : "cái"}${w.formScore ? ` • Tư thế ${w.formScore}/100` : ""} • <span class="wk-fair-badge ${w.verificationSource === "manual_edited" || w.verificationSource === "motion_fallback" ? "warn" : ""}">${escHtml(wkGetSourceLabel(w.verificationSource || "ai_pose"))}</span></div>
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
@@ -4265,9 +4382,33 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
     const b = document.getElementById("wkBtnVoice");
     if (b) b.className = `btn btn-sm ${wkState.voiceOn ? "btn-tonal" : "btn-outline"}`;
   }
-  function wkManualDelta(d) { wkState.count = Math.max(0, wkState.count + d); playTone(d > 0 ? 640 : 420, 0.1); wkSyncHud(); }
+  function wkManualDelta(d) {
+    const nowMs = performance.now();
+    wkState.count = Math.max(0, wkState.count + d);
+    if (d > 0) {
+      wkAntiCheat.manualEdits += 1;
+      wkMarkSource("manual_edited");
+      if (nowMs - wkAntiCheat.lastManualMs < 1800 && !wkState.cameraOn) {
+        showToast("💡 Bật camera trước để AI tự đếm động tác chuẩn hơn nhé!");
+      }
+      wkAntiCheat.lastManualMs = nowMs;
+    } else {
+      wkUpdateAntiCheatBar();
+    }
+    playTone(d > 0 ? 640 : 420, 0.1);
+    wkSyncHud();
+  }
   function wkResetSet() {
     wkState.counting = false; wkState.countdown = 0; wkState.count = 0; wkState.elapsed = 0;
+    wkAntiCheat.source = wkState.engine === "motion" ? "motion_fallback" : "ai_pose";
+    wkAntiCheat.manualEdits = 0;
+    wkAntiCheat.lastManualMs = 0;
+    wkAntiCheat.peakProg = 0;
+    wkAntiCheat.minProg = 1;
+    wkAntiCheat.repIntervals = [];
+    wkAntiCheat.lastPoseSeenMs = 0;
+    wkAntiCheat.validPoseFrames = 0;
+    wkUpdateAntiCheatBar();
     wkResetTracker();
     wkSetDepthUi(0);
     wkState.frames = []; wkState.aiResult = null;
@@ -4502,7 +4643,7 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
                   if (wkConfirm(cand, holdN)) {
                     if (cand === "down") { wkState.phase = "down"; cap = true; }
                     else if (cand === "up") {
-                      if (wkState.phase === "down" && wkState.counting && now - wkState.lastRepMs > 550) { wkState.count++; wkState.lastRepMs = now; cap = true; wkOnRepAdded(false); }
+                      if (wkState.phase === "down" && wkState.counting && wkRecordValidRep(now, prog)) { cap = true; wkOnRepAdded(false); }
                       wkState.phase = "up";
                     }
                   }
@@ -4528,7 +4669,7 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
                   if (wkConfirm(cand, holdN)) {
                     if (cand === "down") { wkState.phase = "down"; cap = true; }
                     else if (cand === "up") {
-                      if (wkState.phase === "down" && wkState.counting && now - wkState.lastRepMs > 520) { wkState.count++; wkState.lastRepMs = now; cap = true; wkOnRepAdded(false); }
+                      if (wkState.phase === "down" && wkState.counting && wkRecordValidRep(now, prog)) { cap = true; wkOnRepAdded(false); }
                       wkState.phase = "up";
                     }
                   }
@@ -4558,17 +4699,17 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
                     : (sens === "relaxed" ? -0.10 : sens === "strict" ? -0.45 : -0.25);
                   prog = wkClamp01((lift - dnT) / Math.max(0.25, upT - dnT));
                   let legsOkUp = true, legsOkDn = true;
-                  if (id === "jumping_jack" && sens !== "relaxed" && wkVis(lms[27]) >= minV && wkVis(lms[28]) >= minV) {
+                  if (id === "jumping_jack" && wkVis(lms[27]) >= Math.max(0.2, minV - 0.05) && wkVis(lms[28]) >= Math.max(0.2, minV - 0.05)) {
                     const ratio = Math.abs(lms[27].x - lms[28].x) / Math.max(0.05, Math.abs(ls.x - rs.x));
                     wkState.smooth2 = wkState.smooth2 === null ? ratio : wkState.smooth2 * 0.65 + ratio * 0.35;
-                    legsOkUp = wkState.smooth2 > (sens === "strict" ? 1.18 : 0.98);
-                    legsOkDn = wkState.smooth2 < (sens === "strict" ? 0.92 : 1.12);
+                    legsOkUp = wkState.smooth2 > (sens === "strict" ? 1.18 : sens === "relaxed" ? 0.92 : 1.04);
+                    legsOkDn = wkState.smooth2 < (sens === "strict" ? 0.94 : sens === "relaxed" ? 1.18 : 1.10);
                   }
                   const cand = (lift > upT && legsOkUp) ? "up" : (lift < dnT && legsOkDn) ? "down" : null;
                   if (wkConfirm(cand, holdN)) {
                     if (cand === "up") { wkState.phase = "up"; cap = true; }
                     else if (cand === "down") {
-                      if (wkState.phase === "up" && wkState.counting && now - wkState.lastRepMs > 420) { wkState.count++; wkState.lastRepMs = now; cap = true; wkOnRepAdded(false); }
+                      if (wkState.phase === "up" && wkState.counting && wkRecordValidRep(now, prog)) { cap = true; wkOnRepAdded(false); }
                       wkState.phase = "down";
                     }
                   }
@@ -4589,11 +4730,11 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
                   const lN = lOk ? (lk.y - lh.y) / tLen : 1, rN = rOk ? (rk.y - rh.y) / tLen : 1;
                   prog = wkClamp01((dropT - Math.min(lN, rN)) / Math.max(0.12, dropT - liftT));
                   if (lOk) {
-                    if (lN < liftT) { wkState.lHold++; if (wkState.lHold >= holdN && !wkState.lKnee) { wkState.lKnee = true; if (wkState.counting && now - wkState.lastRepMs > 280) { wkState.count++; wkState.lastRepMs = now; cap = true; wkOnRepAdded(false); } } }
+                    if (lN < liftT) { wkState.lHold++; if (wkState.lHold >= holdN && !wkState.lKnee) { wkState.lKnee = true; if (wkState.counting && wkRecordValidRep(now, Math.max(0.5, prog))) { cap = true; wkOnRepAdded(false); } } }
                     else if (lN > dropT) { wkState.lHold = 0; wkState.lKnee = false; }
                   }
                   if (rOk) {
-                    if (rN < liftT) { wkState.rHold++; if (wkState.rHold >= holdN && !wkState.rKnee) { wkState.rKnee = true; if (wkState.counting && now - wkState.lastRepMs > 280) { wkState.count++; wkState.lastRepMs = now; cap = true; wkOnRepAdded(false); } } }
+                    if (rN < liftT) { wkState.rHold++; if (wkState.rHold >= holdN && !wkState.rKnee) { wkState.rKnee = true; if (wkState.counting && wkRecordValidRep(now, Math.max(0.5, prog))) { cap = true; wkOnRepAdded(false); } } }
                     else if (rN > dropT) { wkState.rHold = 0; wkState.rKnee = false; }
                   }
                   phaseTxt = (wkState.lKnee || wkState.rKnee) ? "Gối cao!" : "Sẵn sàng";
@@ -4625,6 +4766,10 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
                   cueTxt = ok ? "Giữ chắc cơ bụng & thở đều — AI đang đếm giây!" : `Giữ vai – hông – cổ chân thẳng hàng (≥${minAng}°)`;
                 }
               }
+              if (wkState.counting) {
+                wkAntiCheat.peakProg = Math.max(wkAntiCheat.peakProg, prog);
+                wkAntiCheat.minProg = Math.min(wkAntiCheat.minProg, prog);
+              }
               wkSetDepthUi(prog);
               if (phEl) { phEl.textContent = phaseTxt; phEl.className = `cam-pill ${visOk ? "ok" : "warn"}`; }
               if (cueEl) cueEl.textContent = cueTxt;
@@ -4636,6 +4781,7 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
             }
           } catch (_) {}
         } else if (mode === "motion") {
+          if (wkAntiCheat.source === "ai_pose") wkMarkSource("motion_fallback");
           if (!wkState.motCanvas) { wkState.motCanvas = document.createElement("canvas"); wkState.motCanvas.width = 48; wkState.motCanvas.height = 64; }
           const mc = wkState.motCanvas.getContext("2d", { willReadFrequently: true });
           mc.drawImage(v, 0, 0, 48, 64);
@@ -4710,6 +4856,8 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
   function wkApplyGeminiCount() {
     if (!wkState.aiResult) return;
     wkState.count = Math.max(0, Number(wkState.aiResult.verifiedCount || 0));
+    wkAntiCheat.manualEdits = 0;
+    wkMarkSource("gemini_verified");
     wkSyncHud();
     showToast("Đã cập nhật số cái theo AI Gemini!");
   }
@@ -4720,10 +4868,14 @@ Trả về DUY NHẤT một JSON object hợp lệ (không markdown) theo đúng
     const ex = wkCurEx();
     const cal = Math.max(1, Math.round(wkState.count * ex.kcal));
     m.workouts = Array.isArray(m.workouts) ? m.workouts : [];
+    const verificationSource = wkAntiCheat.source || (wkState.aiResult ? "gemini_verified" : "ai_pose");
     m.workouts.push({
       id: "wk_" + Date.now(), exerciseId: ex.id, exerciseName: ex.name,
       count: wkState.count, unit: ex.unit, durationSec: Math.max(wkState.count, wkState.elapsed),
-      calories: cal, formScore: wkState.aiResult ? wkState.aiResult.formScore : undefined,
+      calories: cal,
+      verificationSource,
+      manualEdits: wkAntiCheat.manualEdits || 0,
+      formScore: wkState.aiResult ? wkState.aiResult.formScore : undefined,
       aiFeedback: wkState.aiResult ? wkState.aiResult.feedback : undefined,
       time: fmtHHMM(), isoDate: getTodayKey()
     });
