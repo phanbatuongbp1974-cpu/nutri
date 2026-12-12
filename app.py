@@ -84,6 +84,8 @@ def get_gemini_model() -> str:
 def find_html_file() -> Path | None:
     base_dir = Path(__file__).parent
     preferred = [
+        base_dir / "nutrilens_anti_cheat.html",
+        base_dir / "nutrilens_fixed_v2.html",
         base_dir / "nutrilens_fixed_v4.html",
         base_dir / "nutrilens_fixed_v3.html",
         base_dir / "nutrilens_fixed.html",
